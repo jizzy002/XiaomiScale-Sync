@@ -54,6 +54,7 @@ object SyncActivityMapper {
         failure = if (result.kind == SyncKind.FAILED) SyncFailureCategory.SCALE_CONNECTION else SyncFailureCategory.NONE,
         attempts = result.attempts,
         readings = result.collected,
+        skipped = (result.storedSeen - result.collected).coerceAtLeast(0),
     )
 
     fun garmin(summary: PushSummary, occurredAt: Long): SyncActivityEvent? {

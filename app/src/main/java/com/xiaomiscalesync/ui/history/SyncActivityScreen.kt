@@ -123,11 +123,21 @@ private fun SyncEventOutcome.tone(): Tone = when (this) {
 }
 
 private fun SyncActivityEvent.description(): String = when (service) {
-    SyncService.SCALE -> when (outcome) {
-        SyncEventOutcome.COMPLETED -> "${readings} ${if (readings == 1) "reading" else "readings"} collected · ${attempts} ${if (attempts == 1) "attempt" else "attempts"}"
-        SyncEventOutcome.SCALE_NOT_FOUND -> "No scale found after ${attempts} ${if (attempts == 1) "attempt" else "attempts"}."
-        else -> "Scale connection or protocol issue after ${attempts} ${if (attempts == 1) "attempt" else "attempts"}."
+    SyncService.SCALE -> {
+        val attemptText = "$attempts ${if (attempts == 1) "attempt" else "attempts"}"
+        when (outcome) {
+            SyncEventOutcome.COMPLETED -> when {
+                readings > 0 && skipped > 0 -> "$readings new · $skipped already archived · $attemptText"
+                readings > 0 -> "$readings new ${if (readings == 1) "reading" else "readings"} · $attemptText"
+                skipped > 0 -> "0 new · $skipped on scale (already archived) · $attemptText"
+                else -> "0 readings on scale · $attemptText"
+            }
+
+            SyncEventOutcome.SCALE_NOT_FOUND -> "No scale found after $attemptText."
+            else -> "Scale connection or protocol issue after $attemptText."
+        }
     }
+
     SyncService.GARMIN -> when (outcome) {
         SyncEventOutcome.COMPLETED -> when {
             pushed > 0 && skipped > 0 -> "$pushed sent · $skipped already in Garmin"
@@ -135,6 +145,7 @@ private fun SyncActivityEvent.description(): String = when (service) {
             skipped > 0 -> "$skipped already in Garmin"
             else -> "No weigh-ins needed uploading"
         }
+
         SyncEventOutcome.AUTH_REQUIRED -> "Sign in to Garmin Connect to resume uploads."
         SyncEventOutcome.RETRYING -> when (failure) {
             SyncFailureCategory.RATE_LIMITED -> "Garmin rate limited the request; it will retry automatically."
@@ -144,6 +155,7 @@ private fun SyncActivityEvent.description(): String = when (service) {
             SyncFailureCategory.SCALE_CONNECTION -> "Scale connection issue."
             SyncFailureCategory.NONE, SyncFailureCategory.UNKNOWN -> "Upload failed; it will retry automatically."
         }
+
         else -> "Upload did not complete."
     }
 }

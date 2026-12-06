@@ -123,8 +123,19 @@ class FakeScale(
     /** The records string the scale answers 6.1 (and 7.1's count) with. */
     var recordsString: String = DEFAULT_RECORDS
 
-    /** How many stored records [recordsString] holds. */
-    val storedCount: Int get() = if (recordsString.isEmpty()) 0 else recordsString.split("_").size
+    /**
+     * Optional paginated stored-record payloads for event 6.1. When non-null,
+     * action 6.1 emits one event 6.1 per non-empty page instead of a single
+     * event carrying [recordsString], and [storedCount] reflects the total
+     * record count across all pages.
+     */
+    var storedRecordPages: List<String>? = null
+
+    /** How many stored records [storedRecordPages] or [recordsString] holds. */
+    val storedCount: Int
+        get() = storedRecordPages?.sumOf { page ->
+            if (page.isEmpty()) 0 else page.split("_").count { it.isNotBlank() }
+        } ?: if (recordsString.isEmpty()) 0 else recordsString.split("_").count { it.isNotBlank() }
 
     /** Record numbers the app deleted via action 6.2, in order. */
     val deletedRecordNos = CopyOnWriteArrayList<Long>()
@@ -347,8 +358,10 @@ class FakeScale(
         }
         val (tag, data) = receiveFramed(t, char, frame)
         if (tag != TAG_RAND_KEY || data.size != RAND_KEY_BYTES) {
-            throw ProtocolError("expected rand_key (tag 0x%02x, 16 bytes), got tag 0x%02x, %d bytes"
-                .format(TAG_RAND_KEY, tag, data.size))
+            throw ProtocolError(
+                "expected rand_key (tag 0x%02x, 16 bytes), got tag 0x%02x, %d bytes"
+                    .format(TAG_RAND_KEY, tag, data.size)
+            )
         }
         randKey = data
         if (silentAfterRandKey) {
@@ -369,8 +382,10 @@ class FakeScale(
         }
         val (tag, data) = receiveFramed(t, char, frame)
         if (tag != TAG_LOGIN_INFO || data.size != LOGIN_INFO_BYTES) {
-            throw ProtocolError("expected login_info (tag 0x%02x, 32 bytes), got tag 0x%02x, %d bytes"
-                .format(TAG_LOGIN_INFO, tag, data.size))
+            throw ProtocolError(
+                "expected login_info (tag 0x%02x, 32 bytes), got tag 0x%02x, %d bytes"
+                    .format(TAG_LOGIN_INFO, tag, data.size)
+            )
         }
         val derived = sessionKeys(randKey, REMOTE_KEY)
         val expected = hmac(derived.appKey, randKey + REMOTE_KEY)
@@ -439,12 +454,15 @@ class FakeScale(
                 for (script in liveScriptOnFetch) script()
                 sendResult(t, msg.tid, failActionStatus, listOf(MiotCodec.param(3, ParamType.U16, storedCount)))
                 if (failActionStatus == 0 && storedCount > 0) {
-                    replySession(
-                        t,
-                        msg.tid,
-                        MiotCodec.OP_EVENT,
-                        MiotCodec.event(6, 1, listOf(MiotCodec.param(1, ParamType.STRING, recordsString))),
-                    )
+                    val pages = storedRecordPages?.filter { it.isNotEmpty() } ?: listOf(recordsString)
+                    for (page in pages) {
+                        replySession(
+                            t,
+                            msg.tid,
+                            MiotCodec.OP_EVENT,
+                            MiotCodec.event(6, 1, listOf(MiotCodec.param(1, ParamType.STRING, page))),
+                        )
+                    }
                 }
             }
 
@@ -641,9 +659,9 @@ class FakeScale(
          * maxValue (242-byte chunks).
          */
         val DEFAULT_RECORDS: String = (
-            listOf("41,1,1,8025,0,1790000000", "42,0,0,7260,2,1790000060") +
-                (0 until 19).map { i -> "${43 + i},1,1,${7000 + i},0,${1790000120 + i * 60}" }
-            ).joinToString("_")
+                listOf("41,1,1,8025,0,1790000000", "42,0,0,7260,2,1790000060") +
+                        (0 until 19).map { i -> "${43 + i},1,1,${7000 + i},0,${1790000120 + i * 60}" }
+                ).joinToString("_")
 
         /** First probe frame, verbatim from the reference capture. */
         val PROBE_SMALL = hex("0000040006f2")

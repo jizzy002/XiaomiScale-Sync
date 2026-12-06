@@ -42,8 +42,9 @@ import java.time.Clock
  *
  * Protocol facts encoded here (reference client, verbatim):
  *  - every session pushes the pinned profile JSON with action 7.1;
- *  - action 6.1 fetches the stored archive (event `6.1`, param 1 = the
- *    `no,mid,ut,weight,flag,ts` records string, `_`-separated);
+ *  - action 6.1 fetches the stored archive (one or more event `6.1`
+ *    messages, param 1 = the `no,mid,ut,weight,flag,ts` records string,
+ *    `_`-separated);
  *  - action 6.2 is the only delete, and only ever driven by the explicit
  *    [cleanScaleMemory] API or the queued-cleanup drain — never 4.3;
  *  - live events: `5.3` (p2 stable, p3 weight) while the user steps on,
@@ -71,6 +72,12 @@ class SyncEngine(
     private val config: EngineConfig = EngineConfig(),
     private val clock: Clock = Clock.systemUTC(),
     private val log: (String) -> Unit = {},
+    /**
+     * Optional session factory for user-initiated forced checks
+     * (`syncNow(force = true)`), allowing a longer wake-up window while
+     * keeping automatic background-of-screen triggers on [openSession].
+     */
+    private val openManualSession: suspend () -> ScaleSession? = openSession,
 ) {
 
     private val _state = MutableStateFlow(EngineState())
@@ -151,13 +158,13 @@ class SyncEngine(
             pendingTrigger = null
 
             _state.update { it.copy(phase = EnginePhase.Connecting) }
-            val result = runSync()
+            val result = runSync(manual = force)
             val nowMs = clock.millis()
             if (result.success) {
                 consecutiveFailures = 0
                 nextSyncAllowedAtMs = nowMs + config.minConnectIntervalMs
                 if (result.collected == 0) {
-                    // Fruitless: nothing on the scale. Mute the solicit trigger
+                    // Fruitless: nothing new on the scale. Mute the solicit trigger
                     // that caused it so an idle app does not reconnect all night.
                     solicitMutedUntilMs = nowMs + config.solicitQuietMs
                 }
@@ -209,20 +216,28 @@ class SyncEngine(
 
     // ---------- one sync ----------
 
+    private data class CollectSummary(val collected: Int, val storedSeen: Int)
+
+    private data class StoredBatchStats(val rawCount: Int, val parsedCount: Int, val inserted: Int)
+
     /** Opens one session per attempt (at most [EngineConfig.maxAttempts]). */
-    private suspend fun runSync(): SyncResult {
+    private suspend fun runSync(manual: Boolean): SyncResult {
+        val open = if (manual) openManualSession else openSession
         var attempts = 0
         var collected = 0
+        var storedSeen = 0
         while (attempts < config.maxAttempts) {
             attempts++
-            val session = openSession() ?: return SyncResult(SyncKind.SCALE_ABSENT, attempts, collected)
+            val session = open() ?: return SyncResult(SyncKind.SCALE_ABSENT, attempts, collected, storedSeen)
             try {
                 session.setup()
                 session.login()
                 session.startPump()
                 session.hello()
-                collected += collect(session)
-                return SyncResult(SyncKind.OK, attempts, collected)
+                val summary = collect(session)
+                collected += summary.collected
+                storedSeen = maxOf(storedSeen, summary.storedSeen)
+                return SyncResult(SyncKind.OK, attempts, collected, storedSeen)
             } catch (e: ProtocolError) {
                 // Silence or a refused status: the next attempt reconnects
                 // from scratch — the scale does not survive a half session.
@@ -236,30 +251,69 @@ class SyncEngine(
                 // Anything else is not retryable in-session; it fails the sync
                 // outright rather than burning every attempt on the same error.
                 log("sync attempt $attempts aborted: ${e::class.simpleName}: ${KeyFormat.sanitize(e.message)}")
-                return SyncResult(SyncKind.FAILED, attempts, collected)
+                return SyncResult(SyncKind.FAILED, attempts, collected, storedSeen)
             } finally {
                 runCatching { session.close() }
             }
         }
-        return SyncResult(SyncKind.FAILED, attempts, collected)
+        return SyncResult(SyncKind.FAILED, attempts, collected, storedSeen)
     }
 
     /** Profile push, stored fetch, queued cleanup drain, live listen. */
-    private suspend fun collect(session: ScaleSession): Int {
-        session.action(7, 1, MiotCodec.param(1, ParamType.STRING, profileJson()))
+    private suspend fun collect(session: ScaleSession): CollectSummary {
+        val profileRes = session.action(7, 1, MiotCodec.param(1, ParamType.STRING, profileJson()))
+        val profileCount = (profileRes.params[2] as? Number)?.toInt() ?: 0
 
-        // Stored fetch: 6.1 answers with the count, then pushes event 6.1
-        // carrying the records string — the archive sweep of this session.
+        // Stored fetch: 6.1 answers with the count, then pushes one or more
+        // event 6.1 messages carrying `_`-separated record strings.
         val fetch = session.action(6, 1)
-        val storedCount = (fetch.params[3] as? Int) ?: 0
-        var collected = 0
-        if (storedCount > 0) {
+        val fetchCount = (fetch.params[3] as? Number)?.toInt() ?: 0
+        val expectedCount = if (fetchCount > 0) fetchCount else profileCount
+        log("stored fetch: 7.1 count=$profileCount, 6.1 count=$fetchCount")
+
+        var inserted = 0
+        var rawSeen = 0
+        var eventsReceived = 0
+
+        suspend fun processStoredEvent(event: MiotMessage) {
+            eventsReceived++
+            val payload = event.params[1] as? String
+            if (payload == null) {
+                log("stored event #$eventsReceived had no string payload (params=${event.params.keys})")
+                return
+            }
+            val stats = archiveStored(payload)
+            rawSeen += stats.rawCount
+            inserted += stats.inserted
+            log("stored event #$eventsReceived: ${stats.rawCount} raw, ${stats.parsedCount} valid, ${stats.inserted} new")
+        }
+
+        while (rawSeen < expectedCount) {
+            val timeoutMs = if (eventsReceived == 0 && fetchCount > 0) {
+                config.storedEventTimeoutMs
+            } else {
+                config.storedNextEventTimeoutMs
+            }
             val event = try {
-                withTimeoutOrNull(config.storedEventTimeoutMs) { session.storedEvents.receive() }
+                withTimeoutOrNull(timeoutMs) { session.storedEvents.receive() }
             } catch (e: ClosedReceiveChannelException) {
+                if (eventsReceived > 0) break
                 throw ProtocolError("session died during the stored fetch: ${e.message}")
-            } ?: throw ProtocolError("no stored event for $storedCount records within ${config.storedEventTimeoutMs}ms")
-            collected = archiveStored(event.params[1] as? String ?: return 0)
+            }
+            if (event == null) {
+                if (eventsReceived == 0 && fetchCount > 0) {
+                    throw ProtocolError("no stored event for $fetchCount records within ${timeoutMs}ms")
+                }
+                break
+            }
+            processStoredEvent(event)
+        }
+
+        // Drain any extra event 6.1 already buffered (e.g. if the scale sent a
+        // trailing page or under-reported expectedCount).
+        while (true) {
+            val extra = session.storedEvents.tryReceive().getOrNull() ?: break
+            processStoredEvent(extra)
         }
 
         // Queued scale-memory cleanup (Task 11's queue): drained here, one
@@ -267,21 +321,29 @@ class SyncEngine(
         val queued = repo.takeScaleCleanup()
         if (queued.isNotEmpty()) deleteRecords(session, queued)
 
-        listenLive(session)
-        return collected
+        val liveInserted = listenLive(session)
+        return CollectSummary(
+            collected = inserted + liveInserted,
+            storedSeen = maxOf(rawSeen, fetchCount),
+        )
     }
 
     /** Parses the records string and merges the plausible records. */
-    private suspend fun archiveStored(records: String): Int {
+    private suspend fun archiveStored(records: String): StoredBatchStats {
         val receiveUnix = clock.instant().epochSecond
-        val news = records.split("_").mapNotNull { parseStored(it, receiveUnix) }
-        if (news.isEmpty()) return 0
-        return repo.merge(news).inserted
+        val segments = records.split("_")
+            .map { it.trim { ch -> ch <= ' ' || ch == '\u0000' } }
+            .filter { it.isNotEmpty() }
+        val news = segments.mapNotNull { parseStored(it, receiveUnix) }
+        val inserted = if (news.isEmpty()) 0 else repo.merge(news).inserted
+        return StoredBatchStats(rawCount = segments.size, parsedCount = news.size, inserted = inserted)
     }
 
     /** `no,mid,ut,weight,flag,ts` → [NewWeighIn]; null on garbage. */
     private fun parseStored(line: String, receiveUnix: Long): NewWeighIn? {
-        val f = line.split(",")
+        val f = line.trim { it <= ' ' || it == '\u0000' }
+            .split(",")
+            .map { it.trim { ch -> ch <= ' ' || ch == '\u0000' } }
         if (f.size < 6) return null
         val recordNo = f[0].toLongOrNull() ?: return null
         val memberMid = f[1].toLongOrNull() ?: return null
@@ -302,9 +364,10 @@ class SyncEngine(
     /**
      * Live listen: the 5.3 run while the user is on the scale, ended by the
      * 5.4 event (or the idle window). Commits exactly one LIVE record — the
-     * 5.4's when it arrived, else the last stable 5.3 — at commit time.
+     * 5.4's when it arrived, else the last stable 5.3 — at commit time, and
+     * returns the number of newly inserted archive rows (0 or 1).
      */
-    private suspend fun listenLive(session: ScaleSession) {
+    private suspend fun listenLive(session: ScaleSession): Int {
         val startedAt = System.nanoTime()
         var commit: NewWeighIn? = null
         var lastStable: NewWeighIn? = null
@@ -312,47 +375,47 @@ class SyncEngine(
         // First event: short window (the scale pushes 5.3 as weight lands).
         var msg = liveReceive(session, config.liveStartMs)
         try {
-        while (msg != null) {
-            val finished = msg.iid == IID_LIVE_FINISHED
-            when (msg.iid) {
-                IID_LIVE_WEIGHT -> {
-                    val stable = (msg.params[2] as? Int) == 1
-                    val weight = msg.params[3] as? Int
-                    if (weight != null && weight in MIN_WEIGHT_CENTIKG..MAX_WEIGHT_CENTIKG) {
-                        _state.update { it.copy(live = LiveReading(weight, stable)) }
+            while (msg != null) {
+                val finished = msg.iid == IID_LIVE_FINISHED
+                when (msg.iid) {
+                    IID_LIVE_WEIGHT -> {
+                        val stable = (msg.params[2] as? Number)?.toInt() == 1
+                        val weight = (msg.params[3] as? Number)?.toInt()
+                        if (weight != null && weight in MIN_WEIGHT_CENTIKG..MAX_WEIGHT_CENTIKG) {
+                            _state.update { it.copy(live = LiveReading(weight, stable)) }
+                        }
+                        if (stable && weight != null && weight in MIN_WEIGHT_CENTIKG..MAX_WEIGHT_CENTIKG) {
+                            lastStable = NewWeighIn(
+                                weightCentiKg = weight,
+                                recordedAt = clock.instant().epochSecond,
+                                source = WeighInSource.LIVE,
+                                recordNo = null,
+                                // No 5.4 arrived: who stood on the scale is
+                                // ambiguous, so the record carries guest markers
+                                // (flag 2, mid 0) → NEEDS_REVIEW, never auto-pushed.
+                                scaleFlag = AMBIGUOUS_FLAG,
+                                memberMid = AMBIGUOUS_MID,
+                            )
+                        }
                     }
-                    if (stable && weight != null && weight in MIN_WEIGHT_CENTIKG..MAX_WEIGHT_CENTIKG) {
-                        lastStable = NewWeighIn(
-                            weightCentiKg = weight,
-                            recordedAt = clock.instant().epochSecond,
-                            source = WeighInSource.LIVE,
-                            recordNo = null,
-                            // No 5.4 arrived: who stood on the scale is
-                            // ambiguous, so the record carries guest markers
-                            // (flag 2, mid 0) → NEEDS_REVIEW, never auto-pushed.
-                            scaleFlag = AMBIGUOUS_FLAG,
-                            memberMid = AMBIGUOUS_MID,
-                        )
-                    }
-                }
 
-                IID_LIVE_FINISHED -> {
-                    val parsed = parseFinished(msg.params[4] as? String ?: "")
-                    if (parsed != null) commit = parsed
+                    IID_LIVE_FINISHED -> {
+                        val parsed = parseFinished(msg.params[4] as? String ?: "")
+                        if (parsed != null) commit = parsed
+                    }
                 }
+                // 5.4 ends the listen: the weighing is over.
+                if (finished) break
+                if (System.nanoTime() - startedAt > config.liveMaxMs * NANOS_PER_MS) break
+                msg = liveReceive(session, config.liveIdleMs)
             }
-            // 5.4 ends the listen: the weighing is over.
-            if (finished) break
-            if (System.nanoTime() - startedAt > config.liveMaxMs * NANOS_PER_MS) break
-            msg = liveReceive(session, config.liveIdleMs)
-        }
         } finally {
             // The reading is only meaningful while someone is on the scale.
             _state.update { it.copy(live = null) }
         }
 
-        val record = commit ?: lastStable ?: return
-        repo.merge(listOf(record))
+        val record = commit ?: lastStable ?: return 0
+        return repo.merge(listOf(record)).inserted
     }
 
     /**
@@ -361,7 +424,9 @@ class SyncEngine(
      * the timestamp field is carried through the sanity replacement.
      */
     private fun parseFinished(payload: String): NewWeighIn? {
-        val f = payload.split(",")
+        val f = payload.trim { it <= ' ' || it == '\u0000' }
+            .split(",")
+            .map { it.trim { ch -> ch <= ' ' || ch == '\u0000' } }
         if (f.size < 5) return null
         val memberMid = f[0].toLongOrNull() ?: return null
         val weight = f[2].toIntOrNull() ?: return null
@@ -534,7 +599,8 @@ data class EngineConfig(
     val liveStartMs: Long = 5_000L,
     val liveIdleMs: Long = 15_000L,
     val liveMaxMs: Long = 600_000L,
-    val storedEventTimeoutMs: Long = 5_000L,
+    val storedEventTimeoutMs: Long = 10_000L,
+    val storedNextEventTimeoutMs: Long = 2_500L,
 )
 
 /** What a sync ended as. `LastResult` phases carry the [SyncResult.code]. */
@@ -558,12 +624,15 @@ enum class SyncKind { OK, SCALE_ABSENT, FAILED }
 /**
  * The outcome of one [SyncEngine.syncNow]: [success] means the session ran
  * to completion — possibly fruitless ([collected] 0, which the engine reads
- * as a mute-worthy result for solicit triggers).
+ * as a mute-worthy result for solicit triggers). [storedSeen] records how
+ * many stored weigh-ins the scale reported or sent during the fetch so callers
+ * can distinguish "0 readings on scale" from "N on scale, all already archived".
  */
 data class SyncResult(
     val kind: SyncKind,
     val attempts: Int = 0,
     val collected: Int = 0,
+    val storedSeen: Int = 0,
 ) {
     val success: Boolean get() = kind == SyncKind.OK
 

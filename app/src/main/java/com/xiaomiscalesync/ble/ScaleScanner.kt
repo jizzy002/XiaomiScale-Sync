@@ -55,6 +55,9 @@ class ScaleScanner(
     @Volatile
     private var lastSeenMs = 0L
 
+    @Volatile
+    private var lastDecryptWarnMs = 0L
+
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
 
@@ -182,6 +185,13 @@ class ScaleScanner(
                 log("beacon decode failed: ${sanitize(e.message)}")
                 return
             } ?: return
+            if (beacon.decryptFailed) {
+                val warnGap = lastDecryptWarnMs == 0L || now - lastDecryptWarnMs > DECRYPT_LOG_GAP_MS
+                if (warnGap) {
+                    lastDecryptWarnMs = now
+                    log("encrypted scale advertisement could not be decrypted (check BLE KEY in Profile)")
+                }
+            }
             val weighIn = beacon.objects
                 .firstOrNull { it.first == WeighInObjects.OBJ_WEIGH_IN }
                 ?.let { WeighInObjects.parse(it.second) }
@@ -208,11 +218,11 @@ class ScaleScanner(
 
     /**
      * The `SyncEngine` session factory: keys present → wait for a *fresh*
-     * advertisement → connect [AndroidTransport] → hand a [ScaleSession]
-     * over. Returns null (engine sees SCALE_ABSENT) instead of ever
-     * attempting a connection to a scale that is not awake.
+     * advertisement (within [visibilityTimeoutMs]) → connect [AndroidTransport]
+     * → hand a [ScaleSession] over. Returns null (engine sees SCALE_ABSENT)
+     * instead of ever attempting a connection to a scale that is not awake.
      */
-    suspend fun openSession(): ScaleSession? {
+    suspend fun openSession(visibilityTimeoutMs: Long = VISIBILITY_TIMEOUT_MS): ScaleSession? {
         val k = keys()
         val tokenHex = k?.tokenHex
         if (k == null || tokenHex == null) {
@@ -224,7 +234,7 @@ class ScaleScanner(
             return null
         }
         if (!_listening.value) startListening()
-        if (!awaitVisible()) {
+        if (!awaitVisible(visibilityTimeoutMs)) {
             log("scale not visible — step on it to wake it; NOT connecting (sleep discipline)")
             return null
         }
@@ -252,9 +262,9 @@ class ScaleScanner(
         }
     }
 
-    /** Fresh-advertisement gate: a [VISIBLE_FRESH_MS]-recent sighting within 10 s. */
-    private suspend fun awaitVisible(): Boolean {
-        val deadline = System.currentTimeMillis() + VISIBILITY_TIMEOUT_MS
+    /** Fresh-advertisement gate: a [VISIBLE_FRESH_MS]-recent sighting within [timeoutMs]. */
+    private suspend fun awaitVisible(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (freshlySeen()) return true
             delay(200)
@@ -274,8 +284,14 @@ class ScaleScanner(
         /** Re-log visibility at most once per minute while the scale broadcasts. */
         private const val VISIBLE_LOG_GAP_MS = 60_000L
 
+        /** Re-log beacon decrypt failure at most once per minute. */
+        private const val DECRYPT_LOG_GAP_MS = 60_000L
+
         /** How long [openSession] waits for a wake-up advertisement. */
         private const val VISIBILITY_TIMEOUT_MS = 10_000L
+
+        /** Extended wake-up window for a user-initiated "Check scale" tap. */
+        const val MANUAL_VISIBILITY_TIMEOUT_MS = 25_000L
 
         /** An advertisement older than this no longer counts as awake. */
         private const val VISIBLE_FRESH_MS = 4_000L
@@ -303,7 +319,7 @@ class ScaleScanner(
          */
         private val MAC_IN_TEXT = Regex(
             "(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})" +
-                "|(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
+                    "|(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
         )
 
         /** Exception text made safe for logs/UI: every MAC-shaped fragment masked. */

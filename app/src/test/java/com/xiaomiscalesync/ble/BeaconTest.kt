@@ -35,6 +35,7 @@ class BeaconTest {
         assertEquals(0x5948, beacon.frameControl)
         assertEquals(42, beacon.frameCounter)
         assertFalse(beacon.solicit)
+        assertFalse(beacon.decryptFailed)
         // eventKey = counter * 2^24 + extended counter, exactly.
         assertEquals(42L * (1L shl 24) + 0x010203, beacon.eventKey)
         assertEquals(f.eventKey, beacon.eventKey)
@@ -57,6 +58,7 @@ class BeaconTest {
         assertEquals(0x5958, beacon.frameControl)
         assertEquals(7, beacon.frameCounter)
         assertFalse(beacon.solicit)
+        assertFalse(beacon.decryptFailed)
         assertEquals(7L shl 24, beacon.eventKey)
         assertEquals(f.eventKey, beacon.eventKey)
         assertObjectsMatch(f, beacon)
@@ -70,6 +72,7 @@ class BeaconTest {
         assertEquals(0x5b10, beacon.frameControl)
         assertEquals(17, beacon.frameCounter)
         assertTrue(beacon.solicit)
+        assertFalse(beacon.decryptFailed)
         assertEquals(17L shl 24, beacon.eventKey)
         assertEquals(f.eventKey, beacon.eventKey)
         assertTrue(beacon.objects.isEmpty())
@@ -81,6 +84,7 @@ class BeaconTest {
         val wrongKey = f.bindKey.copyOf().also { it[0] = (it[0].toInt() xor 0x01).toByte() }
         val beacon = checkNotNull(BeaconDecoder.decode(f.serviceData, f.mac, wrongKey))
         assertTrue(beacon.objects.isEmpty())
+        assertTrue(beacon.decryptFailed)
         // The unauthenticated header fields are still readable.
         assertEquals(f.frameControl, beacon.frameControl)
         assertEquals(f.frameCounter, beacon.frameCounter)
@@ -92,6 +96,7 @@ class BeaconTest {
         val f = fixture("beacon_weigh_in")
         val beacon = checkNotNull(BeaconDecoder.decode(f.serviceData, f.mac, null))
         assertTrue(beacon.objects.isEmpty())
+        assertTrue(beacon.decryptFailed)
     }
 
     @Test
@@ -99,6 +104,7 @@ class BeaconTest {
         val f = fixture("beacon_weigh_in")
         val beacon = checkNotNull(BeaconDecoder.decode(f.serviceData, f.mac, ByteArray(15)))
         assertTrue(beacon.objects.isEmpty())
+        assertTrue(beacon.decryptFailed)
     }
 
     @Test
@@ -107,19 +113,28 @@ class BeaconTest {
         val weighIn = fixture("beacon_weigh_in")
         assertTrue(weighIn.serviceData.size > 12)
         for (n in 0..11) {
-            assertNull("weigh-in prefix of $n bytes", BeaconDecoder.decode(weighIn.serviceData.copyOf(n), weighIn.mac, weighIn.bindKey))
+            assertNull(
+                "weigh-in prefix of $n bytes",
+                BeaconDecoder.decode(weighIn.serviceData.copyOf(n), weighIn.mac, weighIn.bindKey)
+            )
         }
         // Same bound one field deeper: the MAC field (6) precedes the payload.
         val status = fixture("beacon_status")
         assertTrue(status.serviceData.size > 18)
         for (n in 0..17) {
-            assertNull("status prefix of $n bytes", BeaconDecoder.decode(status.serviceData.copyOf(n), status.mac, status.bindKey))
+            assertNull(
+                "status prefix of $n bytes",
+                BeaconDecoder.decode(status.serviceData.copyOf(n), status.mac, status.bindKey)
+            )
         }
         // Unencrypted frame: truncated exactly at the MAC field boundary.
         val solicit = fixture("beacon_solicit")
         assertEquals(11, solicit.serviceData.size)
         for (n in 0..10) {
-            assertNull("solicit prefix of $n bytes", BeaconDecoder.decode(solicit.serviceData.copyOf(n), solicit.mac, solicit.bindKey))
+            assertNull(
+                "solicit prefix of $n bytes",
+                BeaconDecoder.decode(solicit.serviceData.copyOf(n), solicit.mac, solicit.bindKey)
+            )
         }
         assertNotNull(BeaconDecoder.decode(solicit.serviceData, solicit.mac, solicit.bindKey))
     }
@@ -131,9 +146,9 @@ class BeaconTest {
         // the truncated one is dropped, nothing throws.
         val mac = fixture("beacon_weigh_in").mac
         val serviceData = Vectors.decodeHex("4000cb4d03") + // fc 0x0040, product 0x4dcb, counter 3
-            Vectors.decodeHex("23660100") + // object 0x6623, 1 byte 0x00
-            Vectors.decodeHex("164e09") + // object 0x4e16 header claiming 9 value bytes…
-            Vectors.decodeHex("012f1c") // …but only 3 follow
+                Vectors.decodeHex("23660100") + // object 0x6623, 1 byte 0x00
+                Vectors.decodeHex("164e09") + // object 0x4e16 header claiming 9 value bytes…
+                Vectors.decodeHex("012f1c") // …but only 3 follow
         val beacon = checkNotNull(BeaconDecoder.decode(serviceData, mac, null))
         assertEquals(1, beacon.objects.size)
         assertEquals(0x6623, beacon.objects.single().first)

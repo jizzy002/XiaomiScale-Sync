@@ -276,20 +276,47 @@ private fun StatusCard(
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 6.dp))
             }
             val recoveryDetail = when {
-                recoveryRunning -> "Checking the scale for stored readings…"
+                recoveryRunning -> if (headline == Headline.SYNCING) {
+                    "Reading stored weigh-ins from the scale…"
+                } else {
+                    "Waiting for the scale — tap or step on it briefly to wake it…"
+                }
+
                 syncStatus.lastAttemptAt == null -> "No check yet · readings stay on the scale until collected"
-                syncStatus.outcome == SyncOutcome.SUCCESS -> "Last checked ${time(syncStatus.lastSuccessAt ?: syncStatus.lastAttemptAt)} · " +
-                    "${syncStatus.lastSuccessArchived} new ${if (syncStatus.lastSuccessArchived == 1) "reading" else "readings"}"
+                syncStatus.outcome == SyncOutcome.SUCCESS -> {
+                    val whenChecked = time(syncStatus.lastSuccessAt ?: syncStatus.lastAttemptAt)
+                    val summary = when {
+                        syncStatus.lastSuccessArchived > 0 ->
+                            "${syncStatus.lastSuccessArchived} new ${if (syncStatus.lastSuccessArchived == 1) "reading" else "readings"}"
+
+                        syncStatus.lastSuccessScaleRecords > 0 ->
+                            "0 new (${syncStatus.lastSuccessScaleRecords} on scale, all archived)"
+
+                        syncStatus.lastSuccessScaleRecords == 0 ->
+                            "0 readings on scale"
+
+                        else -> "0 new readings"
+                    }
+                    "Last checked $whenChecked · $summary"
+                }
+
                 syncStatus.outcome == SyncOutcome.SCALE_NOT_FOUND -> "Scale not found on last check · " +
-                    (syncStatus.lastSuccessAt?.let { "last success ${time(it)}" } ?: "step on the scale and try again")
+                        (syncStatus.lastSuccessAt?.let { "last success ${time(it)}" }
+                            ?: "step on the scale and try again")
+
                 else -> "Last check did not finish · " +
-                    (syncStatus.lastSuccessAt?.let { "last success ${time(it)}" } ?: "keep the scale nearby and try again")
+                        (syncStatus.lastSuccessAt?.let { "last success ${time(it)}" }
+                            ?: "keep the scale nearby and try again")
             }
             Column(
                 Modifier.padding(top = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Text(recoveryDetail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    recoveryDetail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 recoveryNotice?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
@@ -412,7 +439,7 @@ private fun RecentSection(recent: List<LatestCard>, weightUnit: WeightUnit, onSe
                         )
                         Text(
                             time(row.recordedAt) +
-                                (row.deltaCentiKg?.let { " · ${weightUnit.formatDeltaCentiKg(it)}" } ?: ""),
+                                    (row.deltaCentiKg?.let { " · ${weightUnit.formatDeltaCentiKg(it)}" } ?: ""),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -471,14 +498,16 @@ private fun EmptyCard() {
 private fun BannerFor(banner: Banner, onReview: () -> Unit, onSignIn: () -> Unit) = when (banner) {
     is Banner.Silence -> BannerCard(
         "Scale not heard for ${banner.hours} hours. If its Bluetooth icon stays solid when you " +
-            "step on, take the batteries out for 10 seconds.",
+                "step on, take the batteries out for 10 seconds.",
         tone = Tone.WARNING,
     )
+
     Banner.AuthRequired -> BannerCard(
         "Garmin sign-in expired. Queued weigh-ins will resume after you sign in again.",
         tone = Tone.ERROR,
         action = "Sign in" to onSignIn,
     )
+
     Banner.NeedsReview -> BannerCard(
         "Someone else weighed in.",
         tone = Tone.WARNING,

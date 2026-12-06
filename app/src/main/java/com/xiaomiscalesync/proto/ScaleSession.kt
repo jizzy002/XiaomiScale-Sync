@@ -205,7 +205,7 @@ class ScaleSession(
         if (!MessageDigest.isEqual(expectedRemoteInfo, remoteInfo)) {
             throw ProtocolError(
                 "remote_info HMAC mismatch -- token is wrong (it must be the cloud " +
-                    "'TOKEN' field, not the BLE KEY/bindkey)",
+                        "'TOKEN' field, not the BLE KEY/bindkey)",
             )
         }
         keys = derived
@@ -291,7 +291,7 @@ class ScaleSession(
                 val frame = prop.receive()
                 when {
                     frame.contentEquals(BYTES_RDY) || frame.contentEquals(BYTES_OK) ||
-                        frame.contentEquals(BYTES_ACK) -> acks.send(frame)
+                            frame.contentEquals(BYTES_ACK) -> acks.send(frame)
 
                     isValueStart(frame) -> {
                         val (_, value) = Framing.recvValue(transport, CharId.PROP, frame)
@@ -303,11 +303,16 @@ class ScaleSession(
             }
         } catch (e: ClosedReceiveChannelException) {
             log("pump: link closed")
+            storedEvents.close()
+            liveEvents.close()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             log("pump: failed: ${e.message}")
-            failPending(ProtocolError("session pump failed: ${e.message}"))
+            val err = ProtocolError("session pump failed: ${e.message}")
+            failPending(err)
+            storedEvents.close(err)
+            liveEvents.close(err)
         }
     }
 
@@ -346,7 +351,7 @@ class ScaleSession(
 
     private fun isValueStart(frame: ByteArray): Boolean =
         (frame.size >= 4 && frame[0] == 0.toByte() && frame[1] == 0.toByte() && frame[2] == 0x02.toByte()) ||
-            (frame.size == 6 && frame[0] == 0.toByte() && frame[1] == 0.toByte() && frame[2] == 0.toByte())
+                (frame.size == 6 && frame[0] == 0.toByte() && frame[1] == 0.toByte() && frame[2] == 0.toByte())
 
     private fun failPending(error: Throwable) {
         for (future in pending.values) future.completeExceptionally(error)
@@ -372,9 +377,11 @@ class ScaleSession(
                 // A half-dead transfer can leave an ack in flight — on CMD,
                 // where this send's acks arrive, or in the pump's PROP sink.
                 // Drop both so the next send cannot pair with a stale ack.
-                while (acks.tryReceive().isSuccess) { /* drain */ }
+                while (acks.tryReceive().isSuccess) { /* drain */
+                }
                 val cmd = transport.notifications.getValue(CharId.CMD)
-                while (cmd.tryReceive().isSuccess) { /* drain */ }
+                while (cmd.tryReceive().isSuccess) { /* drain */
+                }
                 throw e
             }
         }

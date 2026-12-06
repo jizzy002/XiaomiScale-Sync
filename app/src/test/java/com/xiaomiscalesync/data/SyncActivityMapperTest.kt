@@ -10,12 +10,23 @@ import org.junit.Test
 class SyncActivityMapperTest {
     @Test
     fun scaleOutcomesMapWithoutRawErrorDetails() {
-        val success = SyncActivityMapper.scale(SyncResult(SyncKind.OK, attempts = 2, collected = 4), 50)
+        val success = SyncActivityMapper.scale(SyncResult(SyncKind.OK, attempts = 2, collected = 4, storedSeen = 7), 50)
         assertEquals(SyncService.SCALE, success.service)
         assertEquals(SyncEventOutcome.COMPLETED, success.outcome)
         assertEquals(4, success.readings)
+        assertEquals(3, success.skipped)
         assertEquals(2, success.attempts)
         assertEquals(SyncFailureCategory.NONE, success.failure)
+
+        val allDuplicates =
+            SyncActivityMapper.scale(SyncResult(SyncKind.OK, attempts = 1, collected = 0, storedSeen = 5), 50)
+        assertEquals(0, allDuplicates.readings)
+        assertEquals(5, allDuplicates.skipped)
+
+        val liveOnly =
+            SyncActivityMapper.scale(SyncResult(SyncKind.OK, attempts = 1, collected = 1, storedSeen = 0), 50)
+        assertEquals(1, liveOnly.readings)
+        assertEquals(0, liveOnly.skipped)
 
         val absent = SyncActivityMapper.scale(SyncResult(SyncKind.SCALE_ABSENT, 3), 51)
         assertEquals(SyncEventOutcome.SCALE_NOT_FOUND, absent.outcome)
@@ -56,7 +67,12 @@ class SyncActivityMapperTest {
     @Test
     fun eventsSortNewestFirstWithStableTieBreakingAndKeepLatestHundred() {
         val events = (1L..120L).map { id ->
-            SyncActivityEvent(id = id, occurredAt = id / 2, service = SyncService.SCALE, outcome = SyncEventOutcome.COMPLETED)
+            SyncActivityEvent(
+                id = id,
+                occurredAt = id / 2,
+                service = SyncService.SCALE,
+                outcome = SyncEventOutcome.COMPLETED
+            )
         }
 
         val retained = SyncActivityMapper.newestFirst(events).take(SyncActivityMapper.MAX_EVENTS)

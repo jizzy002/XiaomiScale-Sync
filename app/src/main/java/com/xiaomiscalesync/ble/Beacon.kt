@@ -19,6 +19,8 @@ import com.xiaomiscalesync.crypto.AuthenticationMismatch
  * @property objects decrypted `<id, value>` objects — empty when the frame
  *   carries none, when no (correct) bind key was available, or when
  *   decryption failed.
+ * @property decryptFailed true when the frame was encrypted (`fc & 0x08`) but
+ *   could not be decrypted (missing/wrong-length bind key or tag mismatch).
  */
 data class Beacon(
     val frameControl: Int,
@@ -26,6 +28,7 @@ data class Beacon(
     val solicit: Boolean,
     val eventKey: Long,
     val objects: List<Pair<Int, ByteArray>>,
+    val decryptFailed: Boolean = false,
 )
 
 /**
@@ -51,7 +54,8 @@ data class BroadcastWeighIn(
  *
  * Failure rules: structurally truncated service data yields null; a wrong or
  * missing bind key (or a tampered ciphertext) yields a [Beacon] with empty
- * objects — decrypt failures are swallowed, never thrown.
+ * objects and [Beacon.decryptFailed] = true — decrypt failures are swallowed,
+ * never thrown.
  */
 object BeaconDecoder {
 
@@ -109,10 +113,10 @@ object BeaconDecoder {
         } else {
             0
         }
-        val objects = if (encrypted) {
+        val (objects, decryptFailed) = if (encrypted) {
             decryptObjects(payload, serviceData, scaleMac, frameCounter, extCounter, bindKey)
         } else {
-            parseObjects(payload)
+            parseObjects(payload) to false
         }
         return Beacon(
             frameControl = frameControl,
@@ -120,13 +124,14 @@ object BeaconDecoder {
             solicit = frameControl and FC_SOLICIT != 0,
             eventKey = frameCounter.toLong() * (1L shl EVENT_COUNTER_SHIFT) + extCounter,
             objects = objects,
+            decryptFailed = decryptFailed,
         )
     }
 
     /**
      * Decrypts the `ct || ext_counter(3) || tag(4)` payload and parses its
-     * objects. A wrong/missing bind key or a bad tag yields an empty list —
-     * decrypt failures never propagate.
+     * objects. A wrong/missing bind key or a bad tag yields an empty list
+     * with `decryptFailed = true` — decrypt failures never propagate.
      */
     private fun decryptObjects(
         payload: ByteArray,
@@ -135,21 +140,21 @@ object BeaconDecoder {
         frameCounter: Int,
         extCounter: Int,
         bindKey: ByteArray?,
-    ): List<Pair<Int, ByteArray>> {
-        if (bindKey == null || bindKey.size != BIND_KEY_BYTES) return emptyList()
+    ): Pair<List<Pair<Int, ByteArray>>, Boolean> {
+        if (bindKey == null || bindKey.size != BIND_KEY_BYTES) return emptyList<Pair<Int, ByteArray>>() to true
         val ctLength = payload.size - TRAILER_BYTES
         // The tag rides after the extended counter, so ct and tag are not
         // contiguous: AesCcm wants ct || tag.
         val ctAndTag = payload.copyOfRange(0, ctLength) +
-            payload.copyOfRange(payload.size - TAG_BYTES, payload.size)
+                payload.copyOfRange(payload.size - TAG_BYTES, payload.size)
         val nonce = macLittleEndian(scaleMac) +
-            byteArrayOf(serviceData[2], serviceData[3]) + // product id, as it appears (le16)
-            byteArrayOf(frameCounter.toByte()) +
-            u24leBytes(extCounter)
+                byteArrayOf(serviceData[2], serviceData[3]) + // product id, as it appears (le16)
+                byteArrayOf(frameCounter.toByte()) +
+                u24leBytes(extCounter)
         return try {
-            parseObjects(AesCcm.decrypt(bindKey, nonce, AAD, ctAndTag))
+            parseObjects(AesCcm.decrypt(bindKey, nonce, AAD, ctAndTag)) to false
         } catch (_: AuthenticationMismatch) {
-            emptyList()
+            emptyList<Pair<Int, ByteArray>>() to true
         }
     }
 
@@ -222,8 +227,8 @@ private fun u16le(buf: ByteArray, at: Int): Int =
 
 private fun u24le(buf: ByteArray, at: Int): Int =
     (buf[at].toInt() and 0xFF) or
-        ((buf[at + 1].toInt() and 0xFF) shl 8) or
-        ((buf[at + 2].toInt() and 0xFF) shl 16)
+            ((buf[at + 1].toInt() and 0xFF) shl 8) or
+            ((buf[at + 2].toInt() and 0xFF) shl 16)
 
 private fun u24leBytes(v: Int): ByteArray = byteArrayOf(
     (v and 0xFF).toByte(),

@@ -90,6 +90,7 @@ class AppGraph private constructor(private val appContext: Context) {
             settings.current().toProfile(latestMine?.weightCentiKg)
         },
         log = ::log,
+        openManualSession = { scanner.openSession(ScaleScanner.MANUAL_VISIBILITY_TIMEOUT_MS) },
     )
 
     /**

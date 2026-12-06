@@ -9,6 +9,7 @@ import com.xiaomiscalesync.garmin.TokenStore
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -38,7 +39,7 @@ object KeyFormat {
     /** Exact-length hex string check (TOKEN 24, BLE KEY 32). */
     fun isHex(value: String?, length: Int): Boolean =
         value != null && value.length == length &&
-            value.all { it in "0123456789abcdefABCDEF" }
+                value.all { it in "0123456789abcdefABCDEF" }
 
     fun isToken(value: String?): Boolean = isHex(value, TOKEN_LENGTH)
 
@@ -68,7 +69,7 @@ object KeyFormat {
      */
     private val MAC_IN_TEXT = Regex(
         "(?:(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})" +
-            "|(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
+                "|(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
     )
 
     /** Exception text made safe for display: every MAC-shaped fragment masked. */
@@ -162,6 +163,13 @@ class Secrets(context: Context) : KeyVault, KeyReader, TokenStore {
 
     private val prefs = context.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
 
+    /**
+     * In-memory plaintext cache keyed by pref key and validated against the
+     * stored ciphertext string so hot BLE scan callbacks avoid repeated
+     * Keystore decryptions while still noticing updates from other instances.
+     */
+    private val decryptedCache = ConcurrentHashMap<String, Pair<String, String>>()
+
     // ------------------------------------------------------------- KeyVault
 
     override fun saveMac(mac: String) {
@@ -217,31 +225,49 @@ class Secrets(context: Context) : KeyVault, KeyReader, TokenStore {
         val refresh = tokens.refreshToken
         val expires = tokens.expiresAtMillis
         put(KEY_GARMIN_ACCESS, tokens.accessToken)
-        if (refresh != null) put(KEY_GARMIN_REFRESH, refresh)
-        else prefs.edit { remove(KEY_GARMIN_REFRESH) }
+        if (refresh != null) {
+            put(KEY_GARMIN_REFRESH, refresh)
+        } else {
+            decryptedCache.remove(KEY_GARMIN_REFRESH)
+            prefs.edit { remove(KEY_GARMIN_REFRESH) }
+        }
         put(KEY_GARMIN_CLIENT, tokens.clientId)
-        if (expires != null) put(KEY_GARMIN_EXPIRES, expires.toString())
-        else prefs.edit { remove(KEY_GARMIN_EXPIRES) }
+        if (expires != null) {
+            put(KEY_GARMIN_EXPIRES, expires.toString())
+        } else {
+            decryptedCache.remove(KEY_GARMIN_EXPIRES)
+            prefs.edit { remove(KEY_GARMIN_EXPIRES) }
+        }
     }
 
     // -------------------------------------------------------------- crypto
 
     private fun put(key: String, value: String) {
-        prefs.edit { putString(key, encrypt(value)) }
+        val encoded = encrypt(value)
+        prefs.edit { putString(key, encoded) }
+        decryptedCache[key] = encoded to value
     }
 
-    private fun get(key: String): String? =
-        prefs.getString(key, null)?.let { stored ->
-            try {
-                decrypt(stored)
-            } catch (_: GeneralSecurityException) {
-                // Keystore key gone / foreign ciphertext → treat as absent.
-                null
-            } catch (_: IllegalArgumentException) {
-                // Corrupt Base64 or malformed record → treat as absent.
-                null
-            }
+    private fun get(key: String): String? {
+        val stored = prefs.getString(key, null) ?: run {
+            decryptedCache.remove(key)
+            return null
         }
+        decryptedCache[key]?.let { (cachedCiphertext, cachedPlain) ->
+            if (cachedCiphertext == stored) return cachedPlain
+        }
+        return try {
+            decrypt(stored).also { decryptedCache[key] = stored to it }
+        } catch (_: GeneralSecurityException) {
+            // Keystore key gone / foreign ciphertext → treat as absent.
+            decryptedCache.remove(key)
+            null
+        } catch (_: IllegalArgumentException) {
+            // Corrupt Base64 or malformed record → treat as absent.
+            decryptedCache.remove(key)
+            null
+        }
+    }
 
     /** AES/GCM/NoPadding; returns `base64(iv):base64(ciphertext)`. */
     private fun encrypt(plain: String): String {
@@ -249,8 +275,8 @@ class Secrets(context: Context) : KeyVault, KeyReader, TokenStore {
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val ciphertext = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
         return Base64.getEncoder().encodeToString(cipher.iv) +
-            IV_SEPARATOR +
-            Base64.getEncoder().encodeToString(ciphertext)
+                IV_SEPARATOR +
+                Base64.getEncoder().encodeToString(ciphertext)
     }
 
     private fun decrypt(stored: String): String {

@@ -249,6 +249,7 @@ class SyncEngineTest {
 
         assertTrue(result!!.success)
         assertEquals(2, result.collected)
+        assertEquals(2, result.storedSeen)
 
         // Mapping ruling: ts→recordedAt, no→recordNo, mid→memberMid, flag→scaleFlag.
         val mine = h.rows.single { it.weightCentiKg == 8025 }
@@ -307,6 +308,7 @@ class SyncEngineTest {
         h.engine.onBeacon(solicitBeacon(9), null)
         val result = h.engine.syncNow()
         assertTrue(result!!.success)
+        assertEquals(1, result.collected)
         watcher.cancel()
 
         // The 5.3 run surfaced on state while connected, then cleared.
@@ -426,6 +428,7 @@ class SyncEngineTest {
         val result = h.engine.syncNow()
         assertTrue(result!!.success)
         assertEquals(3, result.collected) // the implausible weight never lands
+        assertEquals(4, result.storedSeen)
 
         val pairs = h.rows.map { it.weightCentiKg to it.recordedAt }.toSet()
         assertEquals(
@@ -544,7 +547,9 @@ class SyncEngineTest {
         })
 
         h.engine.onBeacon(solicitBeacon(23), null)
-        assertTrue(h.engine.syncNow()!!.success)
+        val result = h.engine.syncNow()!!
+        assertTrue(result.success)
+        assertEquals(1, result.collected)
 
         val row = h.rows.single()
         assertEquals(WeighInSource.LIVE, row.source)
@@ -568,5 +573,104 @@ class SyncEngineTest {
         assertEquals(1, results.count { it != null }) // the loser gets null
         assertEquals(1, h.rig.connectCount) // exactly one connect attempt
         assertTrue(results.filterNotNull().single().success)
+    }
+
+    // ---------- (u) multi-event paginated event 6.1 collects all pages ----------
+
+    @Test(timeout = 20_000)
+    fun paginatedStoredEventsCollectAllPagesEvenWhenFirstPageIsAlreadyArchived() = runBlocking<Unit> {
+        val page1 = "10,1,1,7900,0,1789900000_11,1,1,7910,0,1789903600"
+        val page2 = "12,1,1,7950,0,1789990000_13,1,1,7980,0,1789999000"
+        val h = Harness(configure = { fake ->
+            fake.storedRecordPages = listOf(page1, page2)
+        })
+
+        // Pre-archive page 1 so page 1 alone yields 0 newly inserted rows.
+        h.repo.merge(
+            listOf(
+                com.xiaomiscalesync.data.NewWeighIn(7900, 1_789_900_000L, WeighInSource.STORED, 10L, 0, 1L),
+                com.xiaomiscalesync.data.NewWeighIn(7910, 1_789_903_600L, WeighInSource.STORED, 11L, 0, 1L),
+            ),
+        )
+
+        val result = h.engine.syncNow(force = true)!!
+        assertTrue(result.success)
+        assertEquals(2, result.collected) // both new records from page 2
+        assertEquals(4, result.storedSeen) // all 4 records across both pages
+        assertEquals(setOf(7900, 7910, 7950, 7980), h.rows.map { it.weightCentiKg }.toSet())
+    }
+
+    // ---------- (v) trailing NUL / whitespace in stored payload ----------
+
+    @Test(timeout = 20_000)
+    fun storedRecordsWithTrailingNullsAndWhitespaceParseCleanly() = runBlocking<Unit> {
+        val h = Harness(configure = { fake ->
+            fake.recordsString = " 60, 1, 1, 8050, 0, 1789999000\u0000 _61,1,1,8075,0,1789999120\u0000"
+        })
+
+        val result = h.engine.syncNow(force = true)!!
+        assertTrue(result.success)
+        assertEquals(2, result.collected)
+        assertEquals(2, result.storedSeen)
+        assertEquals(setOf(8050, 8075), h.rows.map { it.weightCentiKg }.toSet())
+    }
+
+    // ---------- (w) live-only weigh-in counts as collected and does not mute solicits ----------
+
+    @Test(timeout = 20_000)
+    fun liveWeighInCountsAsCollectedAndDoesNotMuteSolicits() = runBlocking<Unit> {
+        var sessionNo = 0
+        val h = Harness(configure = { fake ->
+            sessionNo++
+            fake.recordsString = ""
+            if (sessionNo == 1) {
+                fake.liveScriptOnFetch += {
+                    fake.emitFinished(mid = 1, userType = 1, weightCentiKg = 7025, flag = 0, ts = now0)
+                }
+            }
+        })
+
+        assertTrue(h.engine.onBeacon(solicitBeacon(25), null))
+        val first = h.engine.syncNow()!!
+        assertTrue(first.success)
+        assertEquals(1, first.collected)
+
+        // Past the 600 s connect interval, well inside the 3 h mute window:
+        // a new solicit must STILL arm and connect because the live sync was not fruitless.
+        h.clock.advance(600_000)
+        assertTrue(h.engine.onBeacon(solicitBeacon(26), null))
+        assertTrue(h.engine.syncNow()!!.success)
+        assertEquals(2, h.rig.connectCount)
+    }
+
+    // ---------- (x) forced syncNow uses openManualSession ----------
+
+    @Test(timeout = 20_000)
+    fun forcedSyncUsesManualSessionFactoryWhileAutomaticUsesDefault() = runBlocking<Unit> {
+        val clock = FakeClock(now0Ms)
+        val dao = FakeDao()
+        val repo = WeighInRepository(
+            dao,
+            SettingsSource { Settings(onboarded = true, backfillCutoff = null, mid = "1") },
+            nowUnix = { now0 },
+        )
+        val autoRig = Rig(token) { it.recordsString = "" }
+        val manualRig = Rig(token) { it.recordsString = "" }
+        val engine = SyncEngine(
+            repo = repo,
+            openSession = { autoRig.open() },
+            config = EngineConfig(liveStartMs = 100, liveIdleMs = 100, liveMaxMs = 3_000),
+            clock = clock,
+            openManualSession = { manualRig.open() },
+        )
+
+        assertTrue(engine.onBeacon(solicitBeacon(27), null))
+        assertTrue(engine.syncNow()!!.success)
+        assertEquals(1, autoRig.connectCount)
+        assertEquals(0, manualRig.connectCount)
+
+        assertTrue(engine.syncNow(force = true)!!.success)
+        assertEquals(1, autoRig.connectCount)
+        assertEquals(1, manualRig.connectCount)
     }
 }
