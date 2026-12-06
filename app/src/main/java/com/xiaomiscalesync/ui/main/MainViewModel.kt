@@ -7,6 +7,7 @@ import com.xiaomiscalesync.data.WeighInSource
 import com.xiaomiscalesync.sync.EnginePhase
 import com.xiaomiscalesync.sync.EngineState
 import com.xiaomiscalesync.sync.LiveReading
+import com.xiaomiscalesync.update.UpdateNotice
 import com.xiaomiscalesync.work.PushState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -34,6 +35,9 @@ enum class StatusChip(val label: String) {
 
 /** Banners above the cards; copy lives with the screen. */
 sealed class Banner {
+    /** A newer release is available on GitHub (dismissible per version). */
+    data class UpdateAvailable(val version: String, val url: String) : Banner()
+
     /** No advertisement for [hours] (≥ 12) while the app listened. */
     data class Silence(val hours: Int) : Banner()
 
@@ -118,6 +122,7 @@ object MainUi {
         listeningSinceMs: Long?,
         nowMs: Long,
         push: PushState = PushState.IDLE,
+        update: UpdateNotice? = null,
     ): MainUiState {
         val headline = when {
             engine.phase == EnginePhase.Connecting -> Headline.SYNCING
@@ -127,6 +132,7 @@ object MainUi {
         val sorted = records.sortedByDescending { it.recordedAt }
         val newest = sorted.firstOrNull()
         val banners = buildList {
+            if (update != null) add(Banner.UpdateAvailable(update.version, update.releaseUrl))
             if (listeningSinceMs != null) {
                 val quietSince = maxOf(listeningSinceMs, engine.lastHeardAt ?: Long.MIN_VALUE)
                 val quietMs = nowMs - quietSince
@@ -158,6 +164,7 @@ object MainUi {
                 retrying = push == PushState.RETRY_SCHEDULED,
                 authBlocked = authBlocked,
             )
+
             else -> GarminLine.Synced // incl. an app-open pass with nothing to send
         }
     }
@@ -195,6 +202,7 @@ class MainViewModel(
     push: Flow<PushState> = flowOf(PushState.IDLE),
     private val nowMs: () -> Long = System::currentTimeMillis,
     tickMs: Long = 30_000L,
+    update: Flow<UpdateNotice?> = flowOf(null),
 ) {
     private val listeningSince = MutableStateFlow<Long?>(null)
 
@@ -205,10 +213,21 @@ class MainViewModel(
         }
     }
 
-    val uiState: Flow<MainUiState> =
+    private data class CoreInputs(
+        val engine: EngineState,
+        val rows: List<WeighInRecord>,
+        val since: Long?,
+        val pushState: PushState,
+    )
+
+    val uiState: Flow<MainUiState> = combine(
         combine(engineState, records, listeningSince, push, ticks) { engine, rows, since, pushState, _ ->
-            MainUi.reduce(engine, rows, since, nowMs(), pushState)
-        }.distinctUntilChanged()
+            CoreInputs(engine, rows, since, pushState)
+        },
+        update,
+    ) { core, notice ->
+        MainUi.reduce(core.engine, core.rows, core.since, nowMs(), core.pushState, notice)
+    }.distinctUntilChanged()
 
     /** The scan started (screen resumed): the silence window opens now. */
     fun onListeningStarted() {

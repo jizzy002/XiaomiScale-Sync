@@ -6,8 +6,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,9 +15,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.ui.Modifier
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -49,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -64,12 +62,15 @@ import com.xiaomiscalesync.garmin.GarminAuthError
 import com.xiaomiscalesync.ui.CodePrompt
 import com.xiaomiscalesync.ui.SignInDisclosure
 import com.xiaomiscalesync.ui.SignInProvider
+import com.xiaomiscalesync.ui.openExternalUrl
 import com.xiaomiscalesync.ui.onboarding.CaptchaDialog
 import com.xiaomiscalesync.ui.onboarding.CodeDialog
 import com.xiaomiscalesync.ui.onboarding.GarminSso
 import com.xiaomiscalesync.ui.onboarding.MiCloudKeyExtractor
 import com.xiaomiscalesync.ui.theme.Pill
 import com.xiaomiscalesync.ui.theme.Tone
+import com.xiaomiscalesync.update.UpdateChecker
+import com.xiaomiscalesync.update.UpdateStatus
 import com.xiaomiscalesync.work.PushWorker
 import com.xiaomiscalesync.xiaomi.MiCloudClient
 import kotlinx.coroutines.launch
@@ -103,6 +104,7 @@ fun ProfileScreen(onOpenDebug: (() -> Unit)?) {
         )
     }
     val state by viewModel.state.collectAsState()
+    val updateStatus by graph.updater.status.collectAsState()
     val scope = rememberCoroutineScope()
     LaunchedEffect(viewModel) { viewModel.load() }
 
@@ -200,8 +202,8 @@ fun ProfileScreen(onOpenDebug: (() -> Unit)?) {
                 if (advancedOpen) {
                     Text(
                         "Leave this at 1. Only change it if you're moving from an older setup that used " +
-                            "a different XIAOMI_PROFILE_MEMBER_ID. A wrong value sends your weigh-ins to " +
-                            "Needs review instead of Garmin.",
+                                "a different XIAOMI_PROFILE_MEMBER_ID. A wrong value sends your weigh-ins to " +
+                                "Needs review instead of Garmin.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -245,9 +247,53 @@ fun ProfileScreen(onOpenDebug: (() -> Unit)?) {
             Section("About") {
                 InfoRow("Version", versionName(context))
                 InfoRow("Licence", "MIT")
+                when (val u = updateStatus) {
+                    UpdateStatus.Idle -> Unit
+                    UpdateStatus.Checking -> Text(
+                        "Checking GitHub for updates…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    is UpdateStatus.Available -> Text(
+                        "Update available: ${u.notice.version}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+
+                    is UpdateStatus.UpToDate -> Text(
+                        "Up to date (${u.version})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    is UpdateStatus.Failed -> Text(
+                        u.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = updateStatus !is UpdateStatus.Checking,
+                        onClick = { scope.launch { graph.updater.checkNow() } },
+                    ) {
+                        Text(if (updateStatus is UpdateStatus.Checking) "Checking…" else "Check updates")
+                    }
+                    val releaseUrl = (updateStatus as? UpdateStatus.Available)?.notice?.releaseUrl
+                    if (releaseUrl != null) {
+                        FilledTonalButton(onClick = { openExternalUrl(context, releaseUrl) }) {
+                            Text("Open release")
+                        }
+                    } else {
+                        TextButton(onClick = { openExternalUrl(context, UpdateChecker.RELEASES_PAGE_URL) }) {
+                            Text("Releases")
+                        }
+                    }
+                }
                 Text(
                     "Based on the reverse-engineered S200 protocol from faraga1/xiaomi-scale-s200-ble (MIT). " +
-                        "All keys and tokens stay on this phone.",
+                            "All keys and tokens stay on this phone.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -364,7 +410,11 @@ private fun KeyRow(label: String, ok: Boolean) {
 private fun SecretRow(context: Context, label: String, value: String?) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Text(value ?: "missing", style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
         }
         if (value != null) {

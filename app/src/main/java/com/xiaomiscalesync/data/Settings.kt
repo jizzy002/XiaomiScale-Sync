@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.xiaomiscalesync.update.CachedUpdateState
+import com.xiaomiscalesync.update.UpdatePrefs
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -80,7 +82,7 @@ interface SettingsWriter {
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 
 /** DataStore-backed [SettingsSource]/[SettingsWriter]; the app wires the application context once. */
-class SettingsStore(private val dataStore: DataStore<Preferences>) : SettingsSource, SettingsWriter {
+class SettingsStore(private val dataStore: DataStore<Preferences>) : SettingsSource, SettingsWriter, UpdatePrefs {
 
     val settings: Flow<Settings> = dataStore.data.map { it.toSettings() }
 
@@ -122,6 +124,37 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) : SettingsSou
         dataStore.edit { it[KEY_WEIGHT_UNIT] = v.name }
     }
 
+    // --------------------------------------------------------- update prefs
+
+    override suspend fun read(): CachedUpdateState {
+        val prefs = dataStore.data.first()
+        return CachedUpdateState(
+            lastCheckMs = prefs[KEY_UPDATE_CHECK_MS],
+            dismissedVersion = prefs[KEY_UPDATE_DISMISSED],
+            knownVersion = prefs[KEY_UPDATE_VERSION],
+            knownUrl = prefs[KEY_UPDATE_URL],
+        )
+    }
+
+    override suspend fun saveResult(lastCheckMs: Long, knownVersion: String?, knownUrl: String?) {
+        dataStore.edit { p ->
+            p[KEY_UPDATE_CHECK_MS] = lastCheckMs
+            if (knownVersion != null && knownUrl != null) {
+                p[KEY_UPDATE_VERSION] = knownVersion
+                p[KEY_UPDATE_URL] = knownUrl
+            } else {
+                p.remove(KEY_UPDATE_VERSION)
+                p.remove(KEY_UPDATE_URL)
+            }
+        }
+    }
+
+    override suspend fun setDismissedVersion(version: String?) {
+        dataStore.edit { p ->
+            if (version == null) p.remove(KEY_UPDATE_DISMISSED) else p[KEY_UPDATE_DISMISSED] = version
+        }
+    }
+
     private fun Preferences.toSettings(): Settings = Settings(
         onboarded = this[KEY_ONBOARDED] ?: false,
         backfillCutoff = this[KEY_CUTOFF],
@@ -144,6 +177,10 @@ class SettingsStore(private val dataStore: DataStore<Preferences>) : SettingsSou
         private val KEY_MI_ACCOUNT = stringPreferencesKey("mi_account")
         private val KEY_GARMIN_EMAIL = stringPreferencesKey("garmin_email")
         private val KEY_WEIGHT_UNIT = stringPreferencesKey("weight_unit")
+        private val KEY_UPDATE_CHECK_MS = longPreferencesKey("update_last_check_ms")
+        private val KEY_UPDATE_DISMISSED = stringPreferencesKey("update_dismissed_version")
+        private val KEY_UPDATE_VERSION = stringPreferencesKey("update_known_version")
+        private val KEY_UPDATE_URL = stringPreferencesKey("update_known_url")
         fun of(context: Context): SettingsStore = SettingsStore(context.settingsDataStore)
     }
 }

@@ -19,6 +19,8 @@ import com.xiaomiscalesync.garmin.GarminClient
 import com.xiaomiscalesync.garmin.GarminPusher
 import com.xiaomiscalesync.proto.toProfile
 import com.xiaomiscalesync.sync.SyncEngine
+import com.xiaomiscalesync.update.AppUpdater
+import com.xiaomiscalesync.update.UpdateChecker
 import com.xiaomiscalesync.work.PushWorker
 import com.xiaomiscalesync.work.enqueueIfPending
 import java.time.Clock
@@ -54,6 +56,11 @@ class AppGraph private constructor(private val appContext: Context) {
     val syncStatus = SyncStatusStore.of(appContext)
 
     private val http = OkHttpClient()
+
+    val updater = AppUpdater(
+        checker = UpdateChecker(http, installedVersionName(appContext)),
+        prefs = settings,
+    )
 
     /**
      * Background pushes never prompt: a refresh that would need MFA fails
@@ -149,5 +156,9 @@ class AppGraph private constructor(private val appContext: Context) {
             instance ?: synchronized(this) {
                 instance ?: AppGraph(context.applicationContext).also { instance = it }
             }
+
+        private fun installedVersionName(context: Context): String =
+            runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+                .getOrNull() ?: "0.0.0"
     }
 }

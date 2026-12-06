@@ -9,6 +9,7 @@ import com.xiaomiscalesync.sync.EngineState
 import com.xiaomiscalesync.sync.LiveReading
 import com.xiaomiscalesync.sync.SyncKind
 import com.xiaomiscalesync.sync.SyncResult
+import com.xiaomiscalesync.update.UpdateNotice
 import com.xiaomiscalesync.work.PushState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -172,6 +173,35 @@ class MainViewModelTest {
         assertFalse(Banner.NeedsReview in MainUi.reduce(EngineState(), older, t0, t0).banners)
     }
 
+    @Test
+    fun updateBannerShowsWhenNoticeIsPresentAndClearsWhenDismissed() = runBlocking {
+        val update = MutableStateFlow<UpdateNotice?>(
+            UpdateNotice("v0.1.4", "https://github.com/jizzy002/XiaomiScale-Sync/releases/tag/v0.1.4"),
+        )
+        val vm = MainViewModel(
+            MutableStateFlow(EngineState()),
+            MutableStateFlow(emptyList()),
+            nowMs = { t0 },
+            tickMs = 1_000,
+            update = update,
+        )
+
+        val shown = vm.uiState.first { it.banners.any { b -> b is Banner.UpdateAvailable } }
+        assertEquals(
+            listOf(
+                Banner.UpdateAvailable(
+                    "v0.1.4",
+                    "https://github.com/jizzy002/XiaomiScale-Sync/releases/tag/v0.1.4"
+                )
+            ),
+            shown.banners.filterIsInstance<Banner.UpdateAvailable>(),
+        )
+
+        update.value = null
+        val cleared = vm.uiState.first { it.banners.none { b -> b is Banner.UpdateAvailable } }
+        assertTrue(cleared.banners.none { it is Banner.UpdateAvailable })
+    }
+
     // ------------------------------------------------- recent list + deltas
 
     @Test
@@ -212,6 +242,7 @@ class MainViewModelTest {
             record(id = 3, recordedAt = 300, category = Category.NEEDS_REVIEW), // never counted
             record(id = 4, recordedAt = 400, status = GarminStatus.PUSHED),
         )
+
         fun line(push: PushState) = MainUi.reduce(EngineState(), records, t0, t0, push).garmin
 
         assertEquals(GarminLine.Waiting(2, retrying = false), line(PushState.IDLE))
@@ -225,10 +256,14 @@ class MainViewModelTest {
             record(id = 1, status = GarminStatus.AUTH_REQUIRED),
             record(id = 2, recordedAt = 200, status = GarminStatus.PENDING),
         )
-        assertEquals(GarminLine.Waiting(1, retrying = false, authBlocked = 1),
-            MainUi.reduce(EngineState(), records, t0, t0).garmin)
-        assertEquals(GarminLine.Waiting(0, retrying = false, authBlocked = 1),
-            MainUi.reduce(EngineState(), listOf(records.first()), t0, t0).garmin)
+        assertEquals(
+            GarminLine.Waiting(1, retrying = false, authBlocked = 1),
+            MainUi.reduce(EngineState(), records, t0, t0).garmin
+        )
+        assertEquals(
+            GarminLine.Waiting(0, retrying = false, authBlocked = 1),
+            MainUi.reduce(EngineState(), listOf(records.first()), t0, t0).garmin
+        )
     }
 
     @Test

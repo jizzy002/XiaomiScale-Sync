@@ -40,6 +40,7 @@ import com.xiaomiscalesync.ui.onboarding.OnboardingViewModel
 import com.xiaomiscalesync.ui.onboarding.WizardAnswers
 import com.xiaomiscalesync.ui.theme.AppIcons
 import com.xiaomiscalesync.xiaomi.MiCloudClient
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
 /**
@@ -146,10 +147,12 @@ private fun MainRoute() {
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var listeningOn by rememberSaveable { mutableStateOf(true) }
 
-    // App open: push anything left pending (e.g. a failed network push).
+    // App open: push anything left pending and run the 24 h release check.
     LaunchedEffect(Unit) {
         DebugTools.purgeLegacyStore(appContext)
-        AppGraph.of(appContext).pushIfPending()
+        val graph = AppGraph.of(appContext)
+        launch { graph.pushIfPending() }
+        launch { graph.updater.checkIfStale() }
     }
 
     if (showSpike) {
@@ -192,6 +195,7 @@ private fun MainRoute() {
                     onOpenHistory = { tab = Tab.HISTORY },
                     onOpenProfile = { tab = Tab.PROFILE },
                 )
+
                 Tab.HISTORY -> HistoryScreen()
                 Tab.PROFILE -> ProfileScreen(onOpenDebug = if (DebugTools.AVAILABLE) ({ showSpike = true }) else null)
             }

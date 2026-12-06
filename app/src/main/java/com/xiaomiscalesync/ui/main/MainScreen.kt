@@ -23,6 +23,8 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
@@ -61,6 +63,8 @@ import com.xiaomiscalesync.data.WeightUnit
 import com.xiaomiscalesync.data.SyncOutcome
 import com.xiaomiscalesync.data.SyncStatus
 import com.xiaomiscalesync.sync.LiveReading
+import com.xiaomiscalesync.ui.openExternalUrl
+import com.xiaomiscalesync.ui.theme.AppIcons
 import com.xiaomiscalesync.ui.theme.Pill
 import com.xiaomiscalesync.ui.formatCentiKg
 import com.xiaomiscalesync.ui.formatDeltaCentiKg
@@ -68,11 +72,13 @@ import com.xiaomiscalesync.ui.theme.Tone
 import com.xiaomiscalesync.ui.theme.container
 import com.xiaomiscalesync.ui.theme.content
 import com.xiaomiscalesync.ui.theme.tone
+import com.xiaomiscalesync.update.UpdateStatus
 import com.xiaomiscalesync.work.PushWorker
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -91,7 +97,8 @@ fun MainScreen(
     onOpenHistory: () -> Unit = {},
     onOpenProfile: () -> Unit = {},
 ) {
-    val appContext = LocalContext.current.applicationContext
+    val context = LocalContext.current
+    val appContext = context.applicationContext
     val graph = AppGraph.of(appContext)
     val scanner = graph.scanner
     val viewModel = remember(graph) {
@@ -99,6 +106,9 @@ fun MainScreen(
             graph.engine.state,
             graph.repo.observe(null),
             push = PushWorker.state(appContext),
+            update = graph.updater.status.map { status ->
+                (status as? UpdateStatus.Available)?.takeUnless { it.dismissed }?.notice
+            },
         )
     }
     val ui by viewModel.uiState.collectAsState(initial = MainUiState())
@@ -187,7 +197,15 @@ fun MainScreen(
                     action = "Allow" to { launcher.launch(missing.toTypedArray()) },
                 )
             }
-            for (banner in ui.banners) BannerFor(banner, onReview = onOpenHistory, onSignIn = onOpenProfile)
+            for (banner in ui.banners) {
+                BannerFor(
+                    banner = banner,
+                    onReview = onOpenHistory,
+                    onSignIn = onOpenProfile,
+                    onUpdate = { url -> openExternalUrl(context, url) },
+                    onDismissUpdate = { version -> scope.launch { graph.updater.dismissBanner(version) } },
+                )
+            }
 
             StatusCard(
                 headline = ui.headline,
@@ -495,7 +513,20 @@ private fun EmptyCard() {
 }
 
 @Composable
-private fun BannerFor(banner: Banner, onReview: () -> Unit, onSignIn: () -> Unit) = when (banner) {
+private fun BannerFor(
+    banner: Banner,
+    onReview: () -> Unit,
+    onSignIn: () -> Unit,
+    onUpdate: (String) -> Unit,
+    onDismissUpdate: (String) -> Unit,
+) = when (banner) {
+    is Banner.UpdateAvailable -> BannerCard(
+        "Update ${banner.version} is available on GitHub.",
+        tone = Tone.PRIMARY,
+        action = "Update" to { onUpdate(banner.url) },
+        onDismiss = { onDismissUpdate(banner.version) },
+    )
+
     is Banner.Silence -> BannerCard(
         "Scale not heard for ${banner.hours} hours. If its Bluetooth icon stays solid when you " +
                 "step on, take the batteries out for 10 seconds.",
@@ -516,7 +547,12 @@ private fun BannerFor(banner: Banner, onReview: () -> Unit, onSignIn: () -> Unit
 }
 
 @Composable
-private fun BannerCard(text: String, tone: Tone, action: Pair<String, () -> Unit>? = null) {
+private fun BannerCard(
+    text: String,
+    tone: Tone,
+    action: Pair<String, () -> Unit>? = null,
+    onDismiss: (() -> Unit)? = null,
+) {
     Surface(
         Modifier.fillMaxWidth(),
         color = tone.container(),
@@ -526,10 +562,15 @@ private fun BannerCard(text: String, tone: Tone, action: Pair<String, () -> Unit
         Row(
             Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
             action?.let { (label, onClick) -> FilledTonalButton(onClick = onClick) { Text(label) } }
+            onDismiss?.let { dismiss ->
+                IconButton(onClick = dismiss) {
+                    Icon(AppIcons.Close, contentDescription = "Dismiss")
+                }
+            }
         }
     }
 }
